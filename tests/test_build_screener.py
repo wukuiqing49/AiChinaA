@@ -202,3 +202,40 @@ def test_realtime_quotes_ignore_stale_snapshot(tmp_path) -> None:
     )
 
     assert payload["stocks"][0]["close"] == 10
+
+
+def test_stale_settlement_returns_pending_without_writing_package(tmp_path, monkeypatch, capsys):
+    from pipeline.jobs import build_screener
+
+    output = tmp_path / "screener.json"
+    monkeypatch.setattr("sys.argv", [
+        "build_screener", "--data-dir", str(tmp_path / "history"),
+        "--output", str(output), "--expected-trade-date", "2026-11-03",
+    ])
+    monkeypatch.setattr(build_screener, "AkShareProvider", FakeProvider)
+    monkeypatch.setattr(build_screener, "build_payload", lambda *_args, **_kwargs: (
+        {"tradeDate": "2026-11-02", "quality": {"coverage": 1.0}}, [],
+    ))
+
+    assert build_screener.main() == 75
+    assert not output.exists()
+    assert "Historical settlement pending" in capsys.readouterr().out
+
+
+def test_ready_settlement_still_rejects_incomplete_coverage(tmp_path, monkeypatch):
+    import pytest
+    from pipeline.jobs import build_screener
+
+    output = tmp_path / "screener.json"
+    monkeypatch.setattr("sys.argv", [
+        "build_screener", "--data-dir", str(tmp_path / "history"),
+        "--output", str(output), "--expected-trade-date", "2026-11-03",
+    ])
+    monkeypatch.setattr(build_screener, "AkShareProvider", FakeProvider)
+    monkeypatch.setattr(build_screener, "build_payload", lambda *_args, **_kwargs: (
+        {"tradeDate": "2026-11-03", "quality": {"coverage": 0.5}}, [],
+    ))
+
+    with pytest.raises(RuntimeError, match="Refusing incomplete screener"):
+        build_screener.main()
+    assert not output.exists()

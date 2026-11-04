@@ -75,35 +75,62 @@ jobs:
           unzip -q data/snapshots/historical-current.zip -d data
           test -f data/historical/checkpoints.json
 
-      - name: Append post-close daily K-lines
-        run: |
-          python -m pipeline.jobs.download_history --repair-names
-          python -m pipeline.jobs.download_history --incremental --workers 4
+      - name: Repair historical instrument names
+        run: python -m pipeline.jobs.download_history --repair-names
 
-      - name: Create and upload refreshed snapshot
+      - name: Fetch real-time market snapshot
+        run: python -m pipeline.jobs.fetch_realtime_quotes --data-dir data/historical
+
+      - name: Settle daily history and validate screener with retries
+        id: settlement
+        shell: bash
+        env:
+          EXPECTED_TRADE_DATE: ${{ needs.calendar.outputs.expected_trade_date }}
+        run: |
+          set -euo pipefail
+          # Providers can still return yesterday's bars shortly after the close.
+          # Incremental retries re-fetch instruments whose checkpoints lag the target.
+          for attempt in 1 2 3; do
+            python -m pipeline.jobs.download_history --incremental --workers 4 --end-date "$EXPECTED_TRADE_DATE"
+            if python -m pipeline.jobs.build_screener --data-dir data/historical --end-date "$EXPECTED_TRADE_DATE" --output reports/screener-publish.json --expected-trade-date "$EXPECTED_TRADE_DATE"; then
+              echo "ready=true" >> "$GITHUB_OUTPUT"
+              break
+            else
+              status=$?
+            fi
+            if [ "$status" -ne 75 ]; then
+              exit "$status"
+            fi
+            if [ "$attempt" = 3 ]; then
+              echo "ready=false" >> "$GITHUB_OUTPUT"
+              echo "Historical data is not ready for ${EXPECTED_TRADE_DATE}; skipping publication and retaining previous data."
+              echo "Core publication skipped: historical data is not ready for ${EXPECTED_TRADE_DATE}. Previous snapshot and published screener retained." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            echo "Historical data is not ready (attempt ${attempt}/3); retrying download in 5 minutes."
+            sleep 300
+          done
+
+      - name: Create and upload validated snapshot
+        if: ${{ steps.settlement.outputs.ready == 'true' }}
         run: |
           python -m pipeline.jobs.snapshot_history --output data/snapshots/historical-current.zip
           python -m pipeline.jobs.snapshot_history --verify data/snapshots/historical-current.zip
           aws s3 cp data/snapshots/historical-current.zip "s3://${R2_BUCKET}/history/${GITHUB_RUN_ID}.zip" --endpoint-url "$R2_ENDPOINT"
           aws s3 cp data/snapshots/historical-current.zip "s3://${R2_BUCKET}/historical-current.zip" --endpoint-url "$R2_ENDPOINT"
 
-      - name: Fetch real-time market snapshot
-        run: |
-          python -m pipeline.jobs.fetch_realtime_quotes --data-dir data/historical
-
-      - name: Compute Screener & Multi-Factor Scores
-        run: |
-          python -m pipeline.jobs.build_screener --data-dir data/historical --output reports/screener-publish.json --expected-trade-date "${{ needs.calendar.outputs.expected_trade_date }}"
-
       - name: Preserve resumable publish artifact
+        if: ${{ steps.settlement.outputs.ready == 'true' }}
         uses: actions/upload-artifact@v4
         with:
           name: screener-publish
           path: reports/screener-publish.json
           retention-days: 30
       - name: Save immutable publish package to R2
+        if: ${{ steps.settlement.outputs.ready == 'true' }}
         run: aws s3 cp reports/screener-publish.json "s3://${R2_BUCKET}/publishes/${GITHUB_RUN_ID}/screener.json" --endpoint-url "$R2_ENDPOINT"
       - name: Publish to Worker
+        if: ${{ steps.settlement.outputs.ready == 'true' }}
         id: publish_core
         run: |
           python -m pipeline.jobs.publish_screener --input reports/screener-publish.json --timeout 300

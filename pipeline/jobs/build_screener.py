@@ -428,7 +428,12 @@ def main() -> int:
         _apply_realtime_quotes(payload, args.data_dir.parent / "realtime" / "tencent-quotes.json")
     quality = payload["quality"]
     if args.expected_trade_date and payload["tradeDate"] != args.expected_trade_date:
-        raise RuntimeError(f"Historical data is stale: expected {args.expected_trade_date}, got {payload['tradeDate']}")
+        print(
+            f"Historical settlement pending: expected {args.expected_trade_date}, "
+            f"got {payload['tradeDate']}. No publish package written."
+        )
+        # A distinct status lets scheduled callers skip stale data without hiding errors.
+        return 75
     if quality["coverage"] < 0.98:
         raise RuntimeError(f"Refusing incomplete screener snapshot: {quality}")
     args.output.parent.mkdir(parents=True, exist_ok=True)
