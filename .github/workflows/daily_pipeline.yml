@@ -1,9 +1,7 @@
 name: Daily A-Share Quant Pipeline
 
 on:
-  schedule:
-    # Post-close historical settlement at 15:35 Beijing Time (07:35 UTC), weekdays.
-    - cron: '35 7 * * 1-5'
+  # Automatic data collection and storage paused at the owner's request.
   workflow_dispatch:
 
 concurrency:
